@@ -48,7 +48,6 @@ fn test_onpair_metadata_golden() {
         "onpair.metadata",
         &OnPairMetadata {
             uncompressed_lengths_ptype: PType::I32 as i32,
-            bits: 12,
             dict_size: 4096,
             total_tokens: 128_000,
             dict_offsets_ptype: PType::U32 as i32,
@@ -315,7 +314,6 @@ fn narrow_codes_offsets(arr: &crate::OnPairArray, target: PType) -> crate::OnPai
             narrowed_array,
             view.uncompressed_lengths().clone(),
             view.array_validity(),
-            view.bits(),
         )
     }
 }

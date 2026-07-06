@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use onpair::CompactDictionaryView;
+use onpair::search;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -14,9 +16,12 @@ use vortex_array::scalar_fn::fns::binary::CompareKernel;
 use vortex_array::scalar_fn::fns::operators::CompareOperator;
 use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 
 use crate::OnPair;
 use crate::OnPairArraySlotsExt;
+use crate::decode::collect_widened;
 
 impl CompareKernel for OnPair {
     fn compare(
@@ -28,29 +33,78 @@ impl CompareKernel for OnPair {
         let Some(constant) = rhs.as_constant() else {
             return Ok(None);
         };
-        let is_empty = match constant.dtype() {
-            DType::Utf8(_) => constant.as_utf8().is_empty(),
-            DType::Binary(_) => constant.as_binary().is_empty(),
+        let needle = match constant.dtype() {
+            DType::Utf8(_) => constant
+                .as_utf8()
+                .value()
+                .map(|value| value.as_bytes().to_vec()),
+            DType::Binary(_) => constant
+                .as_binary()
+                .value()
+                .map(|value| value.as_slice().to_vec()),
             _ => return Ok(None),
         };
-        if is_empty != Some(true) {
+        let Some(needle) = needle else {
             return Ok(None);
-        }
-
-        let lengths = lhs.uncompressed_lengths();
-        let buffer = match operator {
-            // every value is greater than an empty string
-            CompareOperator::Gte => BitBuffer::new_set(lhs.len()),
-            // no value is less than an empty string
-            CompareOperator::Lt => BitBuffer::new_unset(lhs.len()),
-            _ => lengths
-                .binary(
-                    ConstantArray::new(Scalar::zero_value(lengths.dtype()), lengths.len())
-                        .into_array(),
-                    operator.into(),
-                )?
-                .execute(ctx)?,
         };
+
+        let buffer = if needle.is_empty() {
+            let lengths = lhs.uncompressed_lengths();
+            match operator {
+                // every value is greater than an empty string
+                CompareOperator::Gte => BitBuffer::new_set(lhs.len()),
+                // no value is less than an empty string
+                CompareOperator::Lt => BitBuffer::new_unset(lhs.len()),
+                _ => lengths
+                    .binary(
+                        ConstantArray::new(Scalar::zero_value(lengths.dtype()), lengths.len())
+                            .into_array(),
+                        operator.into(),
+                    )?
+                    .execute(ctx)?,
+            }
+        } else {
+            if !matches!(operator, CompareOperator::Eq | CompareOperator::NotEq) {
+                return Ok(None);
+            }
+
+            let dict_offsets = collect_widened::<u32>(lhs.dict_offsets(), ctx)?;
+            let dict = CompactDictionaryView::validate(
+                lhs.dict_bytes().as_slice(),
+                dict_offsets.as_slice(),
+            )
+            .map_err(|e| vortex_err!(InvalidArgument: "Invalid OnPair dictionary: {e}"))?;
+            let query = search::tokenize(&needle, dict);
+
+            let offsets = collect_widened::<u32>(lhs.codes_offsets(), ctx)?;
+            let code_start = offsets[0] as usize;
+            let code_end = offsets[lhs.len()] as usize;
+            vortex_ensure!(
+                code_start <= code_end,
+                "OnPair codes_offsets must be nondecreasing"
+            );
+            vortex_ensure!(
+                code_end <= lhs.codes().len(),
+                "OnPair codes_offsets end {} exceeds codes len {}",
+                code_end,
+                lhs.codes().len()
+            );
+            for window in offsets[..=lhs.len()].windows(2) {
+                vortex_ensure!(
+                    window[0] <= window[1],
+                    "OnPair codes_offsets must be nondecreasing"
+                );
+            }
+            let codes = collect_widened::<u16>(&lhs.codes().slice(code_start..code_end)?, ctx)?;
+
+            let negated = operator == CompareOperator::NotEq;
+            BitBuffer::collect_bool(lhs.len(), |i| {
+                let start = offsets[i] as usize - code_start;
+                let end = offsets[i + 1] as usize - code_start;
+                search::equals(&codes[start..end], &query) != negated
+            })
+        };
+
         Ok(Some(
             BoolArray::new(
                 buffer,
@@ -138,6 +192,37 @@ mod tests {
         assert_arrays_eq!(
             &eq_null,
             &BoolArray::from_iter([None::<bool>, None, None]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn compare_nonempty_string_nullable() -> VortexResult<()> {
+        let input = VarBinArray::from_iter(
+            [Some("hello"), None, Some("world"), Some("hello")],
+            DType::Utf8(Nullability::Nullable),
+        );
+        let mut ctx = SESSION.create_execution_ctx();
+        let arr = onpair_compress(input.as_array(), DEFAULT_DICT12_CONFIG, &mut ctx)?.into_array();
+        let rhs = ConstantArray::new("hello", arr.len()).into_array();
+
+        let eq = arr
+            .binary(rhs.clone(), Operator::Eq)?
+            .execute::<BoolArray>(&mut ctx)?;
+        assert_arrays_eq!(
+            &eq,
+            &BoolArray::from_iter([Some(true), None, Some(false), Some(true)]),
+            &mut ctx
+        );
+
+        let neq = arr
+            .binary(rhs, Operator::NotEq)?
+            .execute::<BoolArray>(&mut ctx)?;
+        assert_arrays_eq!(
+            &neq,
+            &BoolArray::from_iter([Some(false), None, Some(true), Some(false)]),
             &mut ctx
         );
         Ok(())

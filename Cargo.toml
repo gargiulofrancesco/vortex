@@ -199,7 +199,7 @@ num_enum = { version = "0.7.3", default-features = false }
 object_store = { version = "0.13.2", default-features = false }
 once_cell = "1.21"
 oneshot = { version = "0.2.0", features = ["async"] }
-onpair = { version = "0.0.4" }
+onpair = { git = "https://github.com/spiraldb/onpair", rev = "a31dfd507f5e4f07f104a9fd11346dd2d6a20f9b", version = "0.1.0" }
 opentelemetry = "0.32.0"
 opentelemetry-otlp = "0.32.0"
 opentelemetry_sdk = "0.32.0"
